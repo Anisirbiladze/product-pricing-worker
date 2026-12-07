@@ -18,6 +18,58 @@ if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY || !SERPAPI_API_KEY) {
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
 
+// Matched against the result's link AND its store name ("source"), because
+// SerpAPI Google Shopping results often have no direct `link`.
+const PREFERRED_RETAILERS = ["sephora", "ulta", "nordstrom", "macy", "boots", "target", "amazon"];
+
+const clean = (s) => String(s || "").replace(/\s+/g, " ").trim();
+
+function buildQueries(brand, name, category) {
+  const b = clean(brand);
+  const n = clean(name);
+  const c = clean(category);
+  // don't repeat the brand if the name already contains it
+  const brandAndName = b && !n.toLowerCase().includes(b.toLowerCase()) ? `${b} ${n}` : n;
+  const queries = [
+    brandAndName,
+    c && !brandAndName.toLowerCase().includes(c.toLowerCase()) ? `${brandAndName} ${c}` : null,
+    b && c ? `${b} ${c}` : null, // e.g. "Fenty Beauty foundation" when the name is vague
+  ];
+  return [...new Set(queries.filter(Boolean))];
+}
+
+async function searchShopping(q) {
+  const serpUrl = new URL("https://serpapi.com/search.json");
+  serpUrl.searchParams.set("engine", "google_shopping");
+  serpUrl.searchParams.set("q", q);
+  serpUrl.searchParams.set("gl", "us"); // US store → USD prices
+  serpUrl.searchParams.set("hl", "en");
+  serpUrl.searchParams.set("api_key", SERPAPI_API_KEY);
+
+  const serpRes = await fetch(serpUrl.toString());
+  const data = await serpRes.json().catch(() => ({}));
+  if (!serpRes.ok || data.error) {
+    // e.g. quota exhausted / invalid key — log it so it's visible
+    console.error("SerpAPI pricing error", serpRes.status, data.error || serpRes.statusText);
+    // "no results" is reported as an error by SerpAPI — treat it as empty, not failure
+    if (/hasn't returned any results/i.test(data.error || "")) return { items: [] };
+    return { items: [], error: "SerpAPI request failed" };
+  }
+  return { items: data.shopping_results || [] };
+}
+
+const retailerText = (item) => `${item.link || ""} ${item.product_link || ""} ${item.source || ""}`.toLowerCase();
+
+const hasPrice = (item) =>
+  (typeof item.extracted_price === "number" && item.extracted_price > 0) || /\d/.test(item.price || "");
+
+function formatPrice(item) {
+  if (typeof item.extracted_price === "number" && item.extracted_price > 0) {
+    return `$${item.extracted_price.toFixed(2)}`;
+  }
+  return item.price || null;
+}
+
 app.post("/product-pricing", async (req, res) => {
   const { tutorialProductId, name, brand, category } = req.body || {};
   if (!tutorialProductId || !name) {
@@ -27,55 +79,36 @@ app.post("/product-pricing", async (req, res) => {
   }
 
   try {
-    const queryParts = [brand, name, category, "makeup"].filter(Boolean);
-    const q = queryParts.join(" ");
+    // Try from most to least specific — long/odd queries often return nothing.
+    const queries = buildQueries(brand, name, category);
 
-    const serpUrl = new URL("https://serpapi.com/search.json");
-    serpUrl.searchParams.set("engine", "google_shopping");
-    serpUrl.searchParams.set("q", q);
-    serpUrl.searchParams.set("api_key", SERPAPI_API_KEY);
-
-    const serpRes = await fetch(serpUrl.toString());
-    if (!serpRes.ok) {
-      console.error("SerpAPI pricing error", serpRes.status, serpRes.statusText);
-      return res.status(500).json({ error: "SerpAPI request failed" });
-    }
-
-    const serpData = await serpRes.json();
-    const items = serpData.shopping_results || [];
-
-    if (!items.length) {
-      console.log("No shopping results for", q);
-      return res.json({ ok: true, price: null, retailer: null, productUrl: null });
-    }
-
-    const preferredDomains = [
-      "sephora.com",
-      "ulta.com",
-      "nordstrom.com",
-      "macys.com",
-      "boots.com"
-    ];
-
-    let best = null;
-
-    for (const item of items) {
-      const link = item.link || "";
-      if (preferredDomains.some((d) => link.includes(d))) {
-        best = item;
+    let items = [];
+    let usedQuery = null;
+    for (const q of queries) {
+      const result = await searchShopping(q);
+      if (result.error) {
+        return res.status(502).json({ error: result.error });
+      }
+      // only results that actually carry a price are useful
+      items = result.items.filter(hasPrice);
+      if (items.length) {
+        usedQuery = q;
         break;
       }
     }
 
-    if (!best) {
-      best = items[0];
+    if (!items.length) {
+      console.log("No priced shopping results for", queries);
+      return res.json({ ok: true, price: null, retailer: null, productUrl: null });
     }
 
-    const price = best.extracted_price
-      ? `$${best.extracted_price.toFixed(2)}`
-      : best.price || null;
+    // Prefer trusted beauty retailers, otherwise the first priced result
+    const best =
+      items.find((item) => PREFERRED_RETAILERS.some((r) => retailerText(item).includes(r))) || items[0];
 
-    const productUrl = best.link || null;
+    const price = formatPrice(best);
+    const productUrl = best.link || best.product_link || null;
+    console.log(`Priced "${usedQuery}" → ${price} @ ${best.source || "?"}`);
 
     let retailer = null;
     if (best.source) {
